@@ -56,7 +56,7 @@ HTTP_HEADERS = {
     "User-Agent": "CardWarsPDF/1.0 (personal print helper)"
 }
 
-# Order matches the Card Database Set filter (values 0, 1, 2, ...).
+# Fallback order matches the Card Database Set filter (used if offline/unavailable).
 SETS = [
     "Finn Vs Jake",
     "BMO Vs Lady Rainicorn",
@@ -79,6 +79,17 @@ SETS = [
     "Kickstarter #3",
 ]
 
+CUSTOM_COMMUNITY_SET = "Custom Community Cards"
+DARKLANDS_SET = "DarkLands Expansion"
+
+SET_FILTER_RE = re.compile(
+    r'<select\b[^>]*\bid=["\']setFilter["\'][^>]*>(.*?)</select>',
+    re.IGNORECASE | re.DOTALL,
+)
+SET_OPTION_RE = re.compile(
+    r'<option\b[^>]*\bvalue=["\']([^"\']*)["\'][^>]*>(.*?)</option>',
+    re.IGNORECASE | re.DOTALL,
+)
 CARD_ELEMENT_RE = re.compile(
     r'<a\b[^>]*class="[^"]*\bcard-element\b[^"]*"[^>]*>(.*?)</a>',
     re.IGNORECASE | re.DOTALL,
@@ -127,6 +138,73 @@ def _http_get(url, timeout=45):
 def _attr(tag, name):
     match = re.search(rf'\b{re.escape(name)}="([^"]*)"', tag, re.IGNORECASE)
     return html.unescape(match.group(1)) if match else ""
+
+
+def parse_sets_from_database(page_html):
+    """Extract (set_id, name) pairs from <select id="setFilter">."""
+    select_match = SET_FILTER_RE.search(page_html)
+    if not select_match:
+        return []
+
+    parsed = []
+    seen_ids = set()
+    for raw_val, raw_label in SET_OPTION_RE.findall(select_match.group(1)):
+        val = raw_val.strip()
+        label = " ".join(html.unescape(re.sub(r"<[^>]+>", "", raw_label)).split())
+        if not val or not val.isdigit() or not label:
+            continue
+        set_id = int(val)
+        if set_id in seen_ids:
+            continue
+        seen_ids.add(set_id)
+        # Normalize casing for Darklands so it matches the app's label cleanly.
+        if label.casefold() == "darklands expansion":
+            label = DARKLANDS_SET
+        parsed.append((set_id, label))
+    return parsed
+
+
+def _build_set_catalog(parsed_pairs=None):
+    """Return (names_list, name_to_id_dict) including Custom Community Cards."""
+    name_to_id = {}
+    names = []
+
+    if parsed_pairs:
+        for set_id, name in parsed_pairs:
+            name_to_id[name.casefold()] = set_id
+            if name not in names:
+                names.append(name)
+    else:
+        for idx, name in enumerate(SETS):
+            name_to_id[name.casefold()] = idx
+            names.append(name)
+
+    if CUSTOM_COMMUNITY_SET.casefold() not in name_to_id:
+        fallback_id = SETS.index(CUSTOM_COMMUNITY_SET) if CUSTOM_COMMUNITY_SET in SETS else 16
+        name_to_id[CUSTOM_COMMUNITY_SET.casefold()] = fallback_id
+        names.append(CUSTOM_COMMUNITY_SET)
+
+    return names, name_to_id
+
+
+def fetch_set_catalog(progress=None):
+    """Fetch live sets from Card Dweeb, falling back to SETS on failure."""
+    if progress:
+        progress("Loading set list...")
+    try:
+        page = _http_get(DATABASE_URL).decode("utf-8", errors="replace")
+        parsed_pairs = parse_sets_from_database(page)
+        if parsed_pairs:
+            return _build_set_catalog(parsed_pairs)
+    except Exception:
+        pass
+    return _build_set_catalog(None)
+
+
+def fetch_sets(progress=None):
+    """Fetch available set names from Card Dweeb."""
+    names, _ = fetch_set_catalog(progress=progress)
+    return names
 
 
 def _build_card_record(container_tag, inner_html="", href="", fallback_index=0):
@@ -204,19 +282,20 @@ def parse_database(page_html):
     return cards
 
 
-def resolve_set(query):
-    """Resolve a set name to its (index, official name), ignoring case and spacing."""
+def resolve_set(query, available_sets=None):
+    """Resolve a set name to its (index_or_id, official name), ignoring case and spacing."""
+    catalog = available_sets or SETS
     needle = " ".join(query.strip().split()).casefold()
     if not needle:
         return None
     exact = [
-        (index, name) for index, name in enumerate(SETS)
+        (index, name) for index, name in enumerate(catalog)
         if name.casefold() == needle
     ]
     if exact:
         return exact[0]
     partial = [
-        (index, name) for index, name in enumerate(SETS)
+        (index, name) for index, name in enumerate(catalog)
         if needle in name.casefold()
     ]
     if len(partial) == 1:
@@ -225,10 +304,7 @@ def resolve_set(query):
 
 
 def cards_in_set(cards, set_index, set_name=None):
-    is_custom_set = (
-        set_name == "Custom Community Cards"
-        or (0 <= set_index < len(SETS) and SETS[set_index] == "Custom Community Cards")
-    )
+    is_custom_set = set_name == CUSTOM_COMMUNITY_SET
     matched = [
         card for card in cards
         if set_index in card["set_ids"] or (is_custom_set and card.get("custom"))
@@ -302,20 +378,31 @@ def image_urls_for(card):
     folder = "custom" if card["custom"] else "regular"
     candidates = []
 
-    if raw_path.startswith("http://") or raw_path.startswith("https://"):
-        candidates.append(raw_path)
-    elif raw_path.startswith("/"):
-        candidates.append(f"{CARDDWEEB}{raw_path}")
+    if card["custom"]:
+        if raw_path.startswith(("http://", "https://")):
+            candidates.append(raw_path)
+        elif raw_path.startswith("/"):
+            candidates.append(f"{CARDDWEEB}{raw_path}")
+
+    if "/CardImages/small/" in raw_path:
+        regular_path = raw_path.replace("/CardImages/small/", "/CardImages/regular/")
+        candidates.append(f"{CARDDWEEB}{regular_path}")
 
     if filename and filename != "image":
         candidates.extend([
+            f"{CARDDWEEB}/CardImages/regular/{filename}",
+            f"{CARDDWEEB}/CardImages/{folder}/{filename}",
+            f"{CARDDWEEB}/CardImages/upload/{filename}",
             f"{GITHUB_IMAGES}/{folder}/{filename}",
             f"{GITHUB_IMAGES}/upload/{filename}",
             f"{GITHUB_IMAGES}/regular/{filename}",
-            f"{CARDDWEEB}/CardImages/{folder}/{filename}",
-            f"{CARDDWEEB}/CardImages/upload/{filename}",
-            f"{CARDDWEEB}/CardImages/regular/{filename}",
         ])
+
+    if not card["custom"]:
+        if raw_path.startswith(("http://", "https://")):
+            candidates.append(raw_path)
+        elif raw_path.startswith("/"):
+            candidates.append(f"{CARDDWEEB}{raw_path}")
 
     unique = []
     seen = set()
@@ -348,32 +435,36 @@ def download_set_pack(set_query, zip_path, progress=None):
         if progress:
             progress(message)
 
-    resolved = resolve_set(set_query)
+    report("Downloading the Card Database...")
+    page = _http_get(DATABASE_URL).decode("utf-8", errors="replace")
+    parsed_sets = parse_sets_from_database(page)
+    set_names, name_to_id = _build_set_catalog(parsed_sets)
+
+    resolved = resolve_set(set_query, available_sets=set_names)
     if not resolved:
-        known = ", ".join(SETS)
+        known = ", ".join(set_names)
         raise ValueError(
             f"Unknown set: {set_query!r}. Choose one of these:\n{known}"
         )
-    set_index, set_name = resolved
+    _, set_name = resolved
+    set_id = name_to_id[set_name.casefold()]
 
-    db_url = (
-        DARKLANDS_DATABASE_URL
-        if set_name == "DarkLands Expansion"
-        else DATABASE_URL
-    )
-    report(
-        "Downloading the DarkLands Card Database..."
-        if set_name == "DarkLands Expansion"
-        else "Downloading the Card Database..."
-    )
-    page = _http_get(db_url).decode("utf-8", errors="replace")
-    all_cards = parse_database(page)
-    cards = cards_in_set(all_cards, set_index, set_name=set_name)
-    if not cards and set_name == "DarkLands Expansion" and all_cards:
-        cards = sorted(
-            all_cards,
-            key=lambda card: (card["name"].casefold(), _id_sort_key(card["id"])),
+    if set_name == DARKLANDS_SET:
+        report("Downloading the DarkLands Card Database...")
+        darklands_page = _http_get(DARKLANDS_DATABASE_URL).decode(
+            "utf-8", errors="replace"
         )
+        all_cards = parse_database(darklands_page)
+        cards = cards_in_set(all_cards, set_id, set_name=set_name)
+        if not cards and all_cards:
+            cards = sorted(
+                all_cards,
+                key=lambda card: (card["name"].casefold(), _id_sort_key(card["id"])),
+            )
+    else:
+        all_cards = parse_database(page)
+        cards = cards_in_set(all_cards, set_id, set_name=set_name)
+
     if not cards:
         raise ValueError(f"No cards were found for the {set_name} set.")
 
@@ -689,6 +780,7 @@ class CardWarsApp:
         self.paths = []
         self._download_busy = False
         self.deck_choices = {}
+        self.set_choices = list(SETS)
 
         outer = ttk.Frame(root, padding=16)
         outer.pack(fill="both", expand=True)
@@ -713,9 +805,10 @@ class CardWarsApp:
 
         ttk.Label(download, text="Set:").grid(row=0, column=0, sticky="w")
         self.set_var = tk.StringVar(value="Finn Vs Jake")
-        ttk.Combobox(
-            download, textvariable=self.set_var, values=SETS, width=42
-        ).grid(row=0, column=1, sticky="w", padx=8)
+        self.set_box = ttk.Combobox(
+            download, textvariable=self.set_var, values=self.set_choices, width=42
+        )
+        self.set_box.grid(row=0, column=1, sticky="w", padx=8)
         self.download_button = ttk.Button(
             download, text="Download set to ZIP...",
             command=self.download_set
@@ -877,6 +970,24 @@ class CardWarsApp:
         self.status = ttk.Label(outer, text="Ready.")
         self.status.grid(row=16, column=1, columnspan=2, sticky="w", padx=10)
 
+        self.root.after(100, self.refresh_sets)
+
+    def refresh_sets(self):
+        def worker():
+            names = fetch_sets()
+            self.root.after(0, lambda n=names: self._apply_sets(n))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_sets(self, names):
+        if not names:
+            return
+        current = self.set_var.get().strip()
+        self.set_choices = list(names)
+        self.set_box.config(values=self.set_choices)
+        if not current and self.set_choices:
+            self.set_var.set(self.set_choices[0])
+
     def update_auto_detect_controls(self):
         auto_detect = self.auto_detect_var.get()
         self.preset_box.config(state="disabled" if auto_detect else "readonly")
@@ -945,7 +1056,7 @@ class CardWarsApp:
         if not set_query:
             messagebox.showwarning("Set required", "Enter a set name.")
             return
-        if not resolve_set(set_query):
+        if not resolve_set(set_query, available_sets=self.set_choices):
             messagebox.showerror(
                 "Unknown set",
                 "This set name was not found. Choose one from the list, "
