@@ -21,6 +21,7 @@ from card_wars_pdf import (
     download_deck_pack,
     download_set_pack,
     fetch_decks,
+    fetch_sets,
     make_pdf,
     resolve_set,
     safe_filename,
@@ -94,7 +95,7 @@ class CardWarsWebHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/sets":
-            self._send_json(200, {"sets": SETS})
+            self._send_json(200, {"sets": fetch_sets() or SETS})
             return
         if path == "/api/decks":
             try:
